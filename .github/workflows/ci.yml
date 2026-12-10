@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Purpose: Runs the scripts' tests under the oldest and newest Pythons a runner's python3 might be.
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Run the tests
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: uv run --no-project --python "$PYTHON" --with pytest --with pyyaml pytest -q tests
+
+  # Purpose: Lints the workflows, with shellcheck on their run blocks.
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A checksum-verified release binary; the runner's shellcheck lints the run blocks.
+      - name: Install actionlint
+        env:
+          VERSION: "1.7.12"
+          SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -sSfL -o "$archive" "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+      - name: Run actionlint
+        run: '"$RUNNER_TEMP/actionlint" -color'
+
+  # Purpose: Runs each action on a real runner against a throwaway repo and a local bare remote, so nothing reaches GitHub.
+  smoke:
+    name: Smoke (actions on a runner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: actions-src
+          persist-credentials: false
+      # The workspace root becomes the caller's repo, with this checkout ignored inside it, since composite steps run in the workspace.
+      - name: Make a caller repo with a fragment to fold
+        run: |
+          set -euo pipefail
+          git init -q --bare -b main "$RUNNER_TEMP/origin.git"
+          git init -q -b main .
+          git config user.name smoke
+          git config user.email smoke@example.com
+          echo "actions-src/" > .gitignore
+          printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- **First**\n' > CHANGELOG.md
+          mkdir changelog.d
+          echo "# Changelog fragments" > changelog.d/README.md
+          git add -A
+          git commit -q -m "chore(release): v0.1.0 [skip ci]"
+          git tag -a v0.1.0 -m v0.1.0
+          printf '### Fixed\n\n- **Smoke**\n' > changelog.d/fix-smoke.md
+          git add -A
+          git commit -q -m "fix: smoke (#1)"
+          git remote add origin "$RUNNER_TEMP/origin.git"
+          git push -q --follow-tags origin main
+      - name: Fold
+        id: fold
+        uses: ./actions-src/changelog-fold
+        with:
+          push: "false"
+      - name: Plan a forced patch
+        id: plan
+        uses: ./actions-src/release-plan
+        with:
+          version-type: patch
+          current-version: "0.1.0"
+          github-token: ${{ github.token }}
+      - name: Commit the fold without releasing
+        id: cut
+        uses: ./actions-src/release-cut
+        with:
+          release: "false"
+          branch: main
+          github-token: ${{ github.token }}
+      - name: Check the results
+        env:
+          FOLDED: ${{ steps.fold.outputs.folded }}
+          RELEASE: ${{ steps.plan.outputs.release }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          COMMITTED: ${{ steps.cut.outputs.committed }}
+        run: |
+          set -euo pipefail
+          test "$FOLDED" = 1
+          test "$RELEASE" = true
+          test "$VERSION" = 0.1.1
+          test "$COMMITTED" = true
+          git --git-dir "$RUNNER_TEMP/origin.git" log -1 --format=%s main | grep -qxF 'docs(changelog): fold fragments [skip ci]'
+          git --git-dir "$RUNNER_TEMP/origin.git" show main:CHANGELOG.md | grep -qxF -- '- **Smoke**'

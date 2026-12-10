@@ -1,0 +1,39 @@
+name: "Changelog check"
+description: "Fail a PR whose source changed without a changelog.d/<branch>.md fragment, or that edits a changelog directly without the correction label. A repo with no tracked changelog.d/README.md keeps the old check (source changes need a changelog edit); a half-switched repo, or a PR that deletes that README, fails. Draft PRs pass, read from the live PR."
+author: "MakeGov"
+branding:
+  icon: "check-square"
+  color: "blue"
+inputs:
+  github-token:
+    description: "Token that can read the PR (the workflow's GITHUB_TOKEN with pull-requests: read)."
+    default: ${{ github.token }}
+  exempt-paths:
+    description: "Regex of changed paths that need no entry. Fragment folders and the changelogs are always exempt. Default: .github/, .claude/, docs/, README.md, CHANGELOG.md, .gitignore, vendor/, and uv.lock."
+    default: ""
+  bot-allowlist:
+    description: "PR authors allowed to edit a changelog directly, space- or comma-separated (a bot PR that bumps a version, say). Their direct edit counts as the entry."
+    default: ""
+  exempt-authors:
+    description: "PR authors whose PRs need no entry, e.g. dependabot[bot]."
+    default: ""
+  roots:
+    description: "Fragment folders and their changelogs as DIR=FILE, space-separated. Default: changelog.d=CHANGELOG.md, plus docs/changelog.d=docs/CHANGELOG.md when docs/CHANGELOG.md exists."
+    default: ""
+  correction-label:
+    description: "A PR carrying this label may edit a changelog directly, in any section, to correct a bullet. Source changes still need the branch's fragment. Read from the live PR, so a re-run after labeling sees it."
+    default: "changelog: correction"
+runs:
+  using: "composite"
+  steps:
+    # Stdlib only; needs the caller's checkout with history (fetch-depth: 0) to diff against the base branch.
+    - name: Changelog check
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        CHANGELOG_EXEMPT_PATHS: ${{ inputs.exempt-paths }}
+        CHANGELOG_BOT_ALLOWLIST: ${{ inputs.bot-allowlist }}
+        CHANGELOG_EXEMPT_AUTHORS: ${{ inputs.exempt-authors }}
+        CHANGELOG_ROOTS: ${{ inputs.roots }}
+        CHANGELOG_CORRECTION_LABEL: ${{ inputs.correction-label }}
+      run: python3 "$GITHUB_ACTION_PATH/../scripts/changelog_check.py" --ci

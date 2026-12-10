@@ -1,0 +1,83 @@
+name: "Changelog fold"
+description: "Fold changelog.d/ fragments into their changelog. Push mode commits and pushes, re-folding on a non-fast-forward; no-push mode only folds in the caller's checkout, for a version workflow that commits it with its own bump."
+author: "MakeGov"
+branding:
+  icon: "layers"
+  color: "blue"
+inputs:
+  push:
+    description: "true: fold the remote branch, commit as the bot, and push. false: fold the caller's checkout in place (changelog staged, fragments git rm'd) and leave committing to the caller."
+    default: "true"
+  app-client-id:
+    description: "Push mode, optional: client ID of a GitHub App to push as. Without one the push uses github-token, and a GITHUB_TOKEN push starts no other workflow."
+    default: ""
+  app-private-key:
+    description: "Push mode, optional: that App's private key."
+    default: ""
+  github-token:
+    description: "Push mode: the token to push with when no App is given. Needs contents: write."
+    default: ${{ github.token }}
+  branch:
+    description: "Branch to fold and push (push mode). Default: the branch the workflow ran on."
+    default: ""
+  roots:
+    description: "Fragment folders and their changelogs as DIR=FILE, space- or newline-separated. Default: changelog.d=CHANGELOG.md, plus docs/changelog.d=docs/CHANGELOG.md when docs/CHANGELOG.md exists."
+    default: ""
+  mode:
+    description: "auto, unreleased, or dated. auto picks dated when the changelog has `## YYYY-MM-DD` sections."
+    default: "auto"
+  timezone:
+    description: "Timezone for today's date in a dated changelog."
+    default: "America/New_York"
+  max-attempts:
+    description: "Push attempts before giving up when the branch keeps moving."
+    default: "3"
+  bot-name:
+    description: "Commit author and committer name (push mode). Pass the App's bot name when pushing as an App."
+    default: "github-actions[bot]"
+  bot-email:
+    description: "Commit author and committer email (push mode). The numeric prefix is the bot user's id, which links the commit to its account."
+    default: "41898282+github-actions[bot]@users.noreply.github.com"
+outputs:
+  folded:
+    description: "How many fragments were folded (0 when there was nothing to fold)."
+    value: ${{ steps.fold.outputs.folded }}
+  fragments:
+    description: "The folded fragment paths, space-separated."
+    value: ${{ steps.fold.outputs.fragments }}
+runs:
+  using: "composite"
+  steps:
+    # Scoped to the calling repository by default. An App token's push starts workflows, which GITHUB_TOKEN's never does.
+    - name: Mint the push token
+      id: token
+      if: inputs.push == 'true' && inputs.app-client-id != ''
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+    - name: Fold
+      id: fold
+      shell: bash
+      env:
+        CHANGELOG_FOLD_TOKEN: ${{ steps.token.outputs.token || inputs.github-token }}
+        CHANGELOG_FOLD_APP: ${{ steps.token.outputs.token != '' }}
+        CHANGELOG_FOLD_BOT_NAME: ${{ inputs.bot-name }}
+        CHANGELOG_FOLD_BOT_EMAIL: ${{ inputs.bot-email }}
+        FOLD_PUSH: ${{ inputs.push }}
+        FOLD_BRANCH: ${{ inputs.branch }}
+        FOLD_ROOTS: ${{ inputs.roots }}
+        FOLD_MODE: ${{ inputs.mode }}
+        FOLD_TZ: ${{ inputs.timezone }}
+        FOLD_ATTEMPTS: ${{ inputs.max-attempts }}
+      run: |
+        set -euo pipefail
+        args=(--mode "$FOLD_MODE" --timezone "$FOLD_TZ")
+        for root in $FOLD_ROOTS; do args+=(--root "$root"); done
+        if [ "$FOLD_PUSH" = "true" ]; then
+          args+=(--push --max-attempts "$FOLD_ATTEMPTS")
+          if [ -n "$FOLD_BRANCH" ]; then args+=(--branch "$FOLD_BRANCH"); fi
+        else
+          args+=(--stage)
+        fi
+        python3 "$GITHUB_ACTION_PATH/../scripts/changelog_fold.py" "${args[@]}"

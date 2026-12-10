@@ -1,0 +1,45 @@
+name: "Release plan"
+description: "Decide whether this run releases: the highest version:patch|minor|major label across the PRs merged since the last release tag, or a forced bump. Outputs the next version."
+author: "MakeGov"
+branding:
+  icon: "tag"
+  color: "blue"
+inputs:
+  version-type:
+    description: "auto reads the version:* labels on the PRs merged since the last tag; patch, minor, or major forces that bump."
+    default: "auto"
+  current-version:
+    description: "The version the repo carries now, X.Y.Z, read by the caller from its own version source."
+    required: true
+  tag-prefix:
+    description: "What comes before X.Y.Z in a release tag."
+    default: "v"
+  github-token:
+    description: "Token that reads the merged PRs' labels (pull-requests: read)."
+    required: true
+outputs:
+  release:
+    description: "true when this run releases, else false."
+    value: ${{ steps.plan.outputs.release }}
+  bump:
+    description: "patch, minor, major, or none."
+    value: ${{ steps.plan.outputs.bump }}
+  version:
+    description: "The next X.Y.Z; empty when not releasing."
+    value: ${{ steps.plan.outputs.version }}
+  previous:
+    description: "current-version, passed through."
+    value: ${{ steps.plan.outputs.previous }}
+runs:
+  using: "composite"
+  steps:
+    # Needs the caller's checkout with history and tags (fetch-depth: 0) to find the last tag and the commits since it.
+    - name: Plan the release
+      id: plan
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PLAN_VERSION_TYPE: ${{ inputs.version-type }}
+        PLAN_CURRENT_VERSION: ${{ inputs.current-version }}
+        PLAN_TAG_PREFIX: ${{ inputs.tag-prefix }}
+      run: python3 "$GITHUB_ACTION_PATH/../scripts/release_plan.py" --version-type "$PLAN_VERSION_TYPE" --current-version "$PLAN_CURRENT_VERSION" --tag-prefix "$PLAN_TAG_PREFIX"
