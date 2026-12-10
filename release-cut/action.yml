@@ -1,0 +1,67 @@
+name: "Release cut"
+description: "Graduate [Unreleased], commit, tag, push atomically, create the GitHub Release, and dispatch publish and docs workflows; or, when not releasing, commit and push a fold."
+author: "MakeGov"
+branding:
+  icon: "package"
+  color: "blue"
+inputs:
+  release:
+    description: "true to release (release-plan's release output), false to commit a fold only."
+    required: true
+  version:
+    description: "The release's X.Y.Z (release-plan's version output). Ignored when release is false."
+    default: ""
+  changelog:
+    description: "The changelog whose [Unreleased] section graduates."
+    default: "CHANGELOG.md"
+  heading:
+    description: "The release's changelog heading. {version}, {tag}, and {date} are filled in; {date} is today in timezone."
+    default: "## [{version}] - {date}"
+  timezone:
+    description: "Timezone for {date}."
+    default: "America/New_York"
+  tag-prefix:
+    description: "What comes before X.Y.Z in the tag."
+    default: "v"
+  dispatch:
+    description: "Workflow files to run at the new tag after a release, one per line (gh workflow run <file> --ref <tag>)."
+    default: ""
+  dispatch-main:
+    description: "Workflow files to run on the branch after any commit, release or fold, one per line."
+    default: ""
+  branch:
+    description: "Branch to push. Default: the repository's default branch."
+    default: ""
+  github-token:
+    description: "Token that pushes, tags, creates the release, and dispatches (contents: write, actions: write)."
+    required: true
+outputs:
+  tag:
+    description: "The tag pushed; empty when not releasing."
+    value: ${{ steps.cut.outputs.tag }}
+  committed:
+    description: "true when the run pushed a commit, else false."
+    value: ${{ steps.cut.outputs.committed }}
+runs:
+  using: "composite"
+  steps:
+    # Needs the caller's checkout with history and tags (fetch-depth: 0).
+    - name: Cut the release
+      id: cut
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        CUT_RELEASE: ${{ inputs.release }}
+        CUT_VERSION: ${{ inputs.version }}
+        CUT_CHANGELOG: ${{ inputs.changelog }}
+        CUT_HEADING: ${{ inputs.heading }}
+        CUT_TIMEZONE: ${{ inputs.timezone }}
+        CUT_TAG_PREFIX: ${{ inputs.tag-prefix }}
+        CUT_DISPATCH: ${{ inputs.dispatch }}
+        CUT_DISPATCH_MAIN: ${{ inputs.dispatch-main }}
+        CUT_BRANCH: ${{ inputs.branch }}
+      run: >-
+        python3 "$GITHUB_ACTION_PATH/../scripts/release_cut.py"
+        --release "$CUT_RELEASE" --version "$CUT_VERSION" --changelog "$CUT_CHANGELOG"
+        --heading "$CUT_HEADING" --timezone "$CUT_TIMEZONE" --tag-prefix "$CUT_TAG_PREFIX"
+        --dispatch "$CUT_DISPATCH" --dispatch-main "$CUT_DISPATCH_MAIN" --branch "$CUT_BRANCH"
