@@ -360,3 +360,15 @@ def test_a_release_needs_a_version(work, capsys):
 
 def test_dispatch_lists_skip_blank_lines_and_comments():
     assert rc._split_list("publish.yml\n\n  # not yet: docs.yml\n release.yml \n") == ["publish.yml", "release.yml"]
+
+
+@pytest.mark.parametrize("release", ["true", "false"])
+def test_no_token_is_refused_before_anything_is_written(work, origin, fake_gh, monkeypatch, capsys, release):
+    monkeypatch.delenv("GH_TOKEN")
+    head = git(origin, "rev-parse", "main")
+    before = (work / "CHANGELOG.md").read_text()
+    assert _cut(work, "--release", release, "--version", "1.5.0", "--branch", "main", "--dispatch-main", "docs-dispatch.yml") == 2
+    assert "github-token is required" in capsys.readouterr().err
+    assert git(origin, "rev-parse", "main") == head and git(origin, "tag", "--list").split() == ["v1.4.2"]
+    assert (work / "CHANGELOG.md").read_text() == before and git(work, "log", "-1", "--format=%s").strip() == "chore(release): v1.4.2 [skip ci]"
+    assert git(work, "tag", "--list").split() == ["v1.4.2"] and fake_gh.calls == []

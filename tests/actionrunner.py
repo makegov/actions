@@ -126,7 +126,17 @@ def load(name: str) -> dict:
     return yaml.safe_load((ROOT / name / "action.yml").read_text(encoding="utf-8"))
 
 
-def run_action(name: str, *, inputs: dict[str, str] | None = None, cwd: Path, env: dict[str, str] | None = None, token: str = "fake-token", repository: str = "example/widgets") -> Result:
+# A runner never puts these in a step's environment itself; a step gets a token only through the action's own `env:` mapping.
+_NOT_INHERITED = ("GH_TOKEN", "GITHUB_TOKEN")
+
+
+def inherited_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _NOT_INHERITED}
+    env.update({k: v for k, v in (extra or {}).items() if k not in _NOT_INHERITED})
+    return env
+
+
+def run_action(name: str, *, inputs: dict[str, str] | None = None, cwd: Path, env: dict[str, str] | None = None, token: str = "runner-github-token", repository: str = "example/widgets") -> Result:
     meta = load(name)
     github = {"token": token, "repository": repository, "action_path": str(ROOT / name)}
     given = dict(inputs or {})
@@ -151,7 +161,7 @@ def run_action(name: str, *, inputs: dict[str, str] | None = None, cwd: Path, en
             output_file.touch()
             script = Path(tmp) / f"step-{n}.sh"
             script.write_text(step["run"], encoding="utf-8")
-            step_env = {**os.environ, **(env or {}), "GITHUB_ACTIONS": "true", "GITHUB_ACTION_PATH": str(ROOT / name), "GITHUB_OUTPUT": str(output_file), "GITHUB_REPOSITORY": repository}
+            step_env = {**inherited_env(env), "GITHUB_ACTIONS": "true", "GITHUB_ACTION_PATH": str(ROOT / name), "GITHUB_OUTPUT": str(output_file), "GITHUB_REPOSITORY": repository}
             step_env.update({key: interpolate(value, context) for key, value in (step.get("env") or {}).items()})
             proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)], cwd=cwd, env=step_env, capture_output=True, text=True, check=False)
             result.stdout += proc.stdout

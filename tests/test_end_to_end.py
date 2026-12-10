@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 import pytest
 from actionrunner import run_action
-from conftest import clone, commit_all, git
+from conftest import GH_SENTINEL, clone, commit_all, git
 
 README = "# Changelog fragments\n\nAdd `changelog.d/<branch>.md` instead of editing CHANGELOG.md.\n"
 
@@ -25,8 +26,8 @@ def origin(bare, tmp_path):
     return bare
 
 
-def merge(origin: Path, tmp_path: Path, number: int, branch: str, section: str = "Fixed", *, fragment: bool = True) -> None:
-    """A squash-merged PR: its source change and, unless told otherwise, its fragment."""
+def merge(origin: Path, tmp_path: Path, number: int, branch: str, section: str = "Fixed", *, fragment: bool = True) -> str:
+    """A squash-merged PR (its source change and, unless told otherwise, its fragment); returns its merge commit."""
     repo = tmp_path / "merger"
     if not repo.exists():
         clone(origin, repo)
@@ -34,8 +35,9 @@ def merge(origin: Path, tmp_path: Path, number: int, branch: str, section: str =
     (repo / "src.txt").write_text(f"{branch}\n")
     if fragment:
         (repo / "changelog.d" / f"{branch.replace('/', '-')}.md").write_text(f"### {section}\n\n- **{branch}**\n")
-    commit_all(repo, f"{branch.split('/')[0]}: {branch} (#{number})")
+    sha = commit_all(repo, f"{branch.split('/')[0]}: {branch} (#{number})")
     git(repo, "push", "-q", "origin", "main")
+    return sha
 
 
 def version_workflow(origin: Path, workspace: Path, *, version_type: str = "auto") -> dict[str, dict[str, str]]:
@@ -44,20 +46,18 @@ def version_workflow(origin: Path, workspace: Path, *, version_type: str = "auto
     fold = run_action("changelog-fold", inputs={"push": "false"}, cwd=workspace)
     assert fold.returncode == 0, fold.stderr
     current = (workspace / "VERSION").read_text().strip()
-    plan = run_action("release-plan", inputs={"version-type": version_type, "current-version": current, "github-token": "fake-token"}, cwd=workspace)
+    plan = run_action("release-plan", inputs={"version-type": version_type, "current-version": current, "github-token": GH_SENTINEL}, cwd=workspace)
     assert plan.returncode == 0, plan.stderr
     if plan.outputs["release"] == "true":
         (workspace / "VERSION").write_text(plan.outputs["version"] + "\n")
-    cut = run_action("release-cut", inputs={"release": plan.outputs["release"], "version": plan.outputs["version"], "dispatch": "publish.yml", "dispatch-main": "docs-dispatch.yml", "github-token": "fake-token", "branch": "main"}, cwd=workspace)
+    cut = run_action("release-cut", inputs={"release": plan.outputs["release"], "version": plan.outputs["version"], "dispatch": "publish.yml", "dispatch-main": "docs-dispatch.yml", "github-token": GH_SENTINEL, "branch": "main"}, cwd=workspace)
     assert cut.returncode == 0, cut.stderr
     return {"fold": fold.outputs, "plan": plan.outputs, "cut": cut.outputs}
 
 
 def test_labeled_merges_release_and_unlabeled_ones_only_fold(origin, tmp_path, fake_gh):
-    merge(origin, tmp_path, 1, "feat/widgets", "Added")
-    merge(origin, tmp_path, 2, "fix/sprockets")
-    fake_gh.pr(1, "version:minor")
-    fake_gh.pr(2, "version:patch")
+    fake_gh.pr(1, "version:minor", merge_commit=merge(origin, tmp_path, 1, "feat/widgets", "Added"))
+    fake_gh.pr(2, "version:patch", merge_commit=merge(origin, tmp_path, 2, "fix/sprockets"))
 
     run = version_workflow(origin, tmp_path / "run1")
     assert run == {
@@ -74,8 +74,7 @@ def test_labeled_merges_release_and_unlabeled_ones_only_fold(origin, tmp_path, f
     assert release["notes"].endswith("**Full changelog:** https://github.com/example/widgets/compare/v1.4.2...v1.5.0\n")
     assert [c[:5] for c in fake_gh.commands() if c[0] == "workflow"] == [["workflow", "run", "publish.yml", "--ref", "v1.5.0"], ["workflow", "run", "docs-dispatch.yml", "--ref", "main"]]
 
-    merge(origin, tmp_path, 3, "fix/gears")
-    fake_gh.pr(3, "bug")
+    fake_gh.pr(3, "bug", merge_commit=merge(origin, tmp_path, 3, "fix/gears"))
     before = len(fake_gh.calls)
     run = version_workflow(origin, tmp_path / "run2")
     assert run == {"fold": {"folded": "1", "fragments": "changelog.d/fix-gears.md"}, "plan": {"release": "false", "bump": "none", "version": "", "previous": "1.5.0"}, "cut": {"tag": "", "committed": "true"}}
@@ -101,12 +100,11 @@ def test_labeled_merges_release_and_unlabeled_ones_only_fold(origin, tmp_path, f
 
 
 def test_a_version_label_with_nothing_unreleased_fails_before_tagging(origin, tmp_path, fake_gh):
-    merge(origin, tmp_path, 1, "chore/no-entry", fragment=False)
-    fake_gh.pr(1, "version:patch")
+    fake_gh.pr(1, "version:patch", merge_commit=merge(origin, tmp_path, 1, "chore/no-entry", fragment=False))
     workspace = clone(origin, tmp_path / "run")
-    plan = run_action("release-plan", inputs={"current-version": "1.4.2", "github-token": "fake-token"}, cwd=workspace)
+    plan = run_action("release-plan", inputs={"current-version": "1.4.2", "github-token": GH_SENTINEL}, cwd=workspace)
     assert plan.outputs["release"] == "true"
-    cut = run_action("release-cut", inputs={"release": "true", "version": plan.outputs["version"], "github-token": "fake-token", "branch": "main"}, cwd=workspace)
+    cut = run_action("release-cut", inputs={"release": "true", "version": plan.outputs["version"], "github-token": GH_SENTINEL, "branch": "main"}, cwd=workspace)
     assert cut.returncode == 1 and "::error::CHANGELOG.md: `## [Unreleased]` has no entries" in cut.stderr
     assert git(origin, "tag", "--list").split() == ["v1.4.2"]
 
@@ -120,3 +118,61 @@ def test_fold_push_mode_without_an_app_pushes_with_github_token(origin, tmp_path
     assert "::notice::pushing the fold with GITHUB_TOKEN" in fold.stdout
     assert fold.ran == ["Fold"], "the App token step is skipped without app-client-id"
     assert git(origin, "log", "-1", "--format=%an%n%s", "main").splitlines() == ["github-actions[bot]", "docs(changelog): fold changelog.d/fix-sprockets.md"]
+
+
+# --- the token reaches each script only through the action's own input -------
+
+
+def test_release_plan_hands_its_github_token_input_to_gh(origin, tmp_path, fake_gh):
+    fake_gh.pr(1, "version:minor", merge_commit=merge(origin, tmp_path, 1, "feat/widgets", "Added"))
+    workspace = clone(origin, tmp_path / "run")
+    good = run_action("release-plan", inputs={"current-version": "1.4.2", "github-token": GH_SENTINEL}, cwd=workspace)
+    assert good.outputs["release"] == "true"
+    wrong = run_action("release-plan", inputs={"current-version": "1.4.2", "github-token": "not-the-input"}, cwd=workspace)
+    assert wrong.outputs["release"] == "false" and "Bad credentials" in wrong.stderr
+
+
+def test_release_plan_without_a_token_refuses(origin, tmp_path, fake_gh):
+    workspace = clone(origin, tmp_path / "run")
+    plan = run_action("release-plan", inputs={"current-version": "1.4.2", "github-token": ""}, cwd=workspace)
+    assert plan.returncode == 2 and "github-token is required" in plan.stderr and fake_gh.calls == []
+
+
+def test_release_cut_hands_its_github_token_input_to_gh(origin, tmp_path, fake_gh):
+    merge(origin, tmp_path, 1, "fix/sprockets")
+    workspace = clone(origin, tmp_path / "run")
+    run_action("changelog-fold", inputs={"push": "false"}, cwd=workspace)
+    cut = run_action("release-cut", inputs={"release": "true", "version": "1.4.3", "github-token": "not-the-input", "branch": "main", "dispatch": "publish.yml"}, cwd=workspace)
+    assert cut.returncode == 1 and "gh release create v1.4.3 failed: HTTP 401" in cut.stderr
+    assert all(c.get("refused") == "token" for c in fake_gh.calls) and len(fake_gh.calls) == 2
+
+
+@pytest.mark.parametrize("release", ["true", "false"])
+def test_release_cut_without_a_token_writes_nothing(origin, tmp_path, fake_gh, release):
+    merge(origin, tmp_path, 1, "fix/sprockets")
+    head = git(origin, "rev-parse", "main")
+    workspace = clone(origin, tmp_path / "run")
+    run_action("changelog-fold", inputs={"push": "false"}, cwd=workspace)
+    cut = run_action("release-cut", inputs={"release": release, "version": "1.4.3", "github-token": "", "branch": "main", "dispatch-main": "docs.yml"}, cwd=workspace)
+    assert cut.returncode == 2 and "github-token is required" in cut.stderr
+    assert git(origin, "rev-parse", "main") == head and git(origin, "tag", "--list").split() == ["v1.4.2"] and fake_gh.calls == []
+
+
+def test_fold_push_mode_with_an_empty_token_refuses(origin, tmp_path):
+    merge(origin, tmp_path, 1, "fix/sprockets")
+    head = git(origin, "rev-parse", "main")
+    workspace = clone(origin, tmp_path / "run")
+    fold = run_action("changelog-fold", inputs={"branch": "main", "github-token": ""}, cwd=workspace)
+    assert fold.returncode == 2 and "--push needs a token" in fold.stderr
+    assert git(origin, "rev-parse", "main") == head
+
+
+def test_changelog_check_hands_its_github_token_input_to_the_pr_read(tmp_path):
+    """The read goes to a closed local port, so getting as far as the read proves the token arrived."""
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 7}}))
+    env = {"GITHUB_EVENT_PATH": str(event), "GITHUB_API_URL": "https://127.0.0.1:1"}
+    check = run_action("changelog-check", inputs={"github-token": GH_SENTINEL}, cwd=tmp_path, env=env)
+    assert check.returncode == 2 and "couldn't read PR #7" in check.stderr
+    missing = run_action("changelog-check", inputs={"github-token": ""}, cwd=tmp_path, env=env)
+    assert missing.returncode == 2 and "github-token is required" in missing.stderr

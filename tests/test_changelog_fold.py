@@ -590,6 +590,15 @@ def test_push_in_actions_without_an_app_says_the_commit_starts_no_workflow(origi
     assert "### Fixed\n\n- **a**\n" in git(origin, "show", "main:CHANGELOG.md")
 
 
+def test_push_in_actions_without_a_token_is_refused(origin, tmp_path, monkeypatch, capsys):
+    work = clone(origin, tmp_path / "work")
+    head = git(origin, "rev-parse", "main")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert cf.main(["--repo", str(work), "--push", "--branch", "main"]) == 2
+    assert "--push needs a token" in capsys.readouterr().err
+    assert git(origin, "rev-parse", "main") == head and (work / "changelog.d" / "feat-a.md").exists()
+
+
 def test_push_as_an_app_says_nothing_about_github_token(origin, tmp_path, monkeypatch, capsys):
     work = clone(origin, tmp_path / "work")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")

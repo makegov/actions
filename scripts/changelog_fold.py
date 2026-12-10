@@ -9,9 +9,9 @@ Usage:
 
 A folder's README.md is never folded: it marks the folder as taking fragments (`is_fragment_mode`), because git drops the folder itself once the last fragment is gone.
 
-Push mode authenticates with CHANGELOG_FOLD_TOKEN: a GitHub App's installation token when the action mints one, else the workflow's GITHUB_TOKEN. A GITHUB_TOKEN push starts no other workflow, so a repo that needs the fold commit to trigger one (a docs build, say) gives the action App credentials.
+Push mode authenticates with CHANGELOG_FOLD_TOKEN: a GitHub App's installation token when the action mints one, else the workflow's GITHUB_TOKEN; in GitHub Actions it refuses to push without one. A GITHUB_TOKEN push starts no other workflow, so a repo that needs the fold commit to trigger one (a docs build, say) gives the action App credentials.
 
-Exit codes: 0 folded, or nothing to fold · 1 a fragment or changelog can't be folded (nothing written) · 2 usage · 3 the push failed
+Exit codes: 0 folded, or nothing to fold · 1 a fragment or changelog can't be folded (nothing written) · 2 usage, or a push in GitHub Actions without a token · 3 the push failed
 
 Stdlib only, Python 3.10+: the changelog-fold and changelog-check actions run it under the runner's python3 with no install step. Reference: the changelog-fold section of this repo's README.
 """
@@ -634,8 +634,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.push:
             token = os.environ.get("CHANGELOG_FOLD_TOKEN")
-            if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("CHANGELOG_FOLD_APP") != "true":
-                print("::notice::pushing the fold with GITHUB_TOKEN, so the fold commit starts no other workflow; give the action app-client-id and app-private-key if one must run")
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                # The checkout's persisted credentials would push anyway, as whoever checked out, so an empty token is refused rather than silently replaced.
+                if not token:
+                    print("::error::--push needs a token in CHANGELOG_FOLD_TOKEN: the action's github-token, or an App's", file=sys.stderr)
+                    return 2
+                if os.environ.get("CHANGELOG_FOLD_APP") != "true":
+                    print("::notice::pushing the fold with GITHUB_TOKEN, so the fold commit starts no other workflow; give the action app-client-id and app-private-key if one must run")
             branch = args.branch or os.environ.get("GITHUB_REF_NAME") or _current_branch(repo)
             paths = push_fold(repo, roots, branch=branch, token=token, mode=args.mode, today=today, max_attempts=max(1, args.max_attempts), bot_name=args.bot_name, bot_email=args.bot_email)
             _write_outputs(paths)

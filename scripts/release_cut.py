@@ -5,7 +5,7 @@ Usage:
   release_cut.py --release true --version 1.5.0 [--changelog CHANGELOG.md] [--heading "## [{version}] - {date}"] [--tag-prefix v] [--dispatch "publish.yml"] [--dispatch-main "docs-dispatch.yml"]
   release_cut.py --release false [--dispatch-main "docs-dispatch.yml"]
 
-`--release true` graduates `## [Unreleased]` into the new heading (empty subsections dropped, a fresh empty `## [Unreleased]` kept), stages every tracked change, commits `chore(release): <tag> [skip ci]` as github-actions[bot], tags it, pushes the branch and the tag in one atomic push, creates the GitHub Release with the section as its notes, then runs each `--dispatch` workflow at the tag and each `--dispatch-main` workflow on the branch. It refuses, writing nothing, when `[Unreleased]` has no bullets, the heading or the tag already exists, or the checkout is shallow.
+`--release true` graduates `## [Unreleased]` into the new heading (empty subsections dropped, a fresh empty `## [Unreleased]` kept), stages every tracked change, commits `chore(release): <tag> [skip ci]` as github-actions[bot], tags it, pushes the branch and the tag in one atomic push, creates the GitHub Release with the section as its notes, then runs each `--dispatch` workflow at the tag and each `--dispatch-main` workflow on the branch. It refuses, writing nothing, when GH_TOKEN is empty, `[Unreleased]` has no bullets, the heading or the tag already exists, or the checkout is shallow.
 
 `--release false` commits whatever tracked change the working tree holds (a fold) as `docs(changelog): fold fragments [skip ci]`, pushes it, and runs `--dispatch-main` when it committed something.
 
@@ -14,7 +14,7 @@ Once the tag is pushed there is no going back, so every later step runs even whe
 Environment: GH_TOKEN (pushes, the release, the dispatches), GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_EVENT_PATH (the default branch), GITHUB_OUTPUT, GITHUB_STEP_SUMMARY.
 Outputs: tag (empty when not releasing), committed (true/false).
 
-Exit codes: 0 done · 1 refused before anything was written, or a step after the push failed · 2 usage · 3 the push failed
+Exit codes: 0 done · 1 refused before anything was written, or a step after the push failed · 2 usage, or no GH_TOKEN (nothing written) · 3 the push failed
 
 Stdlib only, Python 3.10+. Reference: the release-cut section of this repo's README.
 """
@@ -339,6 +339,10 @@ def main(argv: list[str] | None = None, *, gh: Callable[[list[str]], subprocess.
     repo = args.repo.resolve()
     if args.release and not args.version.strip():
         fail("--release true needs --version")
+        return 2
+    # Checked before anything is written: the checkout's own credentials would still push the commit and the tag, leaving a tag with no release or dispatch, which a rerun can't repair.
+    if not os.environ.get("GH_TOKEN"):
+        fail("github-token is required: it pushes, creates the release, and runs the dispatches")
         return 2
     try:
         if _git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true":

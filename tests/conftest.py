@@ -64,8 +64,11 @@ def bare(tmp_path):
     return path
 
 
+# The token every test's `gh` demands, so a step that doesn't pass the action's `github-token` through as GH_TOKEN fails.
+GH_SENTINEL = "ghs_test_sentinel"
+
 FAKE_GH = '''
-import json, os, shutil, sys
+import json, os, sys
 args = sys.argv[1:]
 state = json.load(open(os.environ["FAKE_GH_STATE"]))
 entry = {"args": args}
@@ -77,11 +80,15 @@ def done(out="", code=0, err=""):
     sys.exit(code)
 def flag(name):
     return args[args.index(name) + 1] if name in args else None
+if os.environ.get("GH_TOKEN") != os.environ["FAKE_GH_EXPECT_TOKEN"]:
+    entry["refused"] = "token"
+    done(err="HTTP 401: Bad credentials (fake gh got the wrong GH_TOKEN)", code=1)
 if args[:2] == ["pr", "view"]:
     pr = state.get("prs", {}).get(args[2])
     if pr is None:
         done(err=f"GraphQL: Could not resolve to a PullRequest with the number of {args[2]}.", code=1)
-    done(json.dumps({"number": int(args[2]), "state": pr.get("state", "MERGED"), "labels": [{"name": n} for n in pr.get("labels", [])]}))
+    merge = {"oid": pr["mergeCommit"]} if pr.get("mergeCommit") else None
+    done(json.dumps({"number": int(args[2]), "state": pr.get("state", "MERGED"), "labels": [{"name": n} for n in pr.get("labels", [])], "mergeCommit": merge}))
 if args[0] == "api":
     sha = args[1].split("/commits/")[1].split("/")[0]
     if sha in state.get("api_fail", []):
@@ -111,12 +118,15 @@ class FakeGh:
     def save(self) -> None:
         self.state_path.write_text(json.dumps(self.state))
 
-    def pr(self, number: int, *labels: str, state: str = "MERGED") -> None:
-        self.state["prs"][str(number)] = {"state": state, "labels": list(labels)}
+    def pr(self, number: int, *labels: str, merge_commit: str | None = None, state: str = "MERGED") -> None:
+        """PR `number`, merged as `merge_commit`, which also answers a lookup of that commit."""
+        self.state["prs"][str(number)] = {"state": state, "labels": list(labels), "mergeCommit": merge_commit}
+        if merge_commit:
+            self.commit_pr(merge_commit, number, *labels)
         self.save()
 
     def commit_pr(self, sha: str, number: int, *labels: str) -> None:
-        self.state["commits"][sha] = [{"number": number, "merged_at": "2026-12-01T00:00:00Z", "labels": [{"name": n} for n in labels]}]
+        self.state["commits"][sha] = [{"number": number, "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": sha, "labels": [{"name": n} for n in labels]}]
         self.save()
 
     def fail(self, what: str, message: str) -> None:
@@ -143,6 +153,7 @@ def fake_gh(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_GH_STATE", str(folder / "state.json"))
     monkeypatch.setenv("FAKE_GH_LOG", str(folder / "calls.jsonl"))
-    monkeypatch.setenv("GH_TOKEN", "fake-token")
+    monkeypatch.setenv("FAKE_GH_EXPECT_TOKEN", GH_SENTINEL)
+    monkeypatch.setenv("GH_TOKEN", GH_SENTINEL)
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/widgets")
     return FakeGh(folder)

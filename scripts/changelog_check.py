@@ -10,7 +10,7 @@ Usage:
 
 CI environment: GITHUB_REPOSITORY, GITHUB_EVENT_PATH, GITHUB_TOKEN, GITHUB_API_URL, CHANGELOG_BASE_REF, CHANGELOG_EXEMPT_PATHS, CHANGELOG_BOT_ALLOWLIST, CHANGELOG_EXEMPT_AUTHORS, CHANGELOG_ROOTS, CHANGELOG_CORRECTION_LABEL.
 
-Exit codes: 0 pass (or skipped as a draft) · 1 the check failed · 2 usage, or the PR couldn't be read
+Exit codes: 0 pass (or skipped as a draft) · 1 the check failed · 2 usage, no token, or the PR couldn't be read
 
 Stdlib only, Python 3.10+, like the fold. Reference: the changelog-check section of this repo's README.
 """
@@ -287,8 +287,11 @@ def run_ci(env: dict[str, str], *, fetch: Callable[[str, int, str, str], dict] =
     except (KeyError, ValueError, OSError, TypeError) as e:
         print(f"::error::changelog check runs on pull_request events only ({e})", file=sys.stderr)
         return 2
+    if not env.get("GITHUB_TOKEN"):
+        print("::error::github-token is required: the check reads the PR's draft status and labels", file=sys.stderr)
+        return 2
     try:
-        pr = fetch(repo, number, env.get("GITHUB_TOKEN", ""), env.get("GITHUB_API_URL") or "https://api.github.com")
+        pr = fetch(repo, number, env["GITHUB_TOKEN"], env.get("GITHUB_API_URL") or "https://api.github.com")
     except (urllib.error.URLError, ValueError, OSError) as e:
         print(f"::error::couldn't read PR #{number} to learn whether it's a draft: {e}", file=sys.stderr)
         return 2

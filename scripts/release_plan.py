@@ -6,12 +6,12 @@ Usage:
 
 `auto` takes the highest `version:patch|minor|major` label across every PR merged into the checked-out branch since the last `<prefix>X.Y.Z` tag reachable from HEAD (all history when there is none). A PR labeled `skip version` doesn't count. No label means no release. `patch`, `minor`, or `major` forces that bump without reading labels.
 
-PRs are found on the branch's first-parent history: a merge commit's `Merge pull request #N` and a squash commit's trailing `(#N)` name theirs, and any other commit is looked up through the API, so a rebase merge counts too. A PR that can't be read is a warning, not a failure. Labels match by exact name.
+PRs are found on the branch's first-parent history. A merge commit's `Merge pull request #N` or a squash commit's trailing `(#N)` names a candidate, which counts only when that PR's merge commit is this commit; any other commit, including a rebase-merged one whose `(#N)` is an issue or an older PR, is looked up through the API. A PR that can't be read is a warning, not a failure. Labels match by exact name.
 
 Environment: GH_TOKEN (for `gh`), GITHUB_REPOSITORY, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY.
 Outputs: release (true/false), bump (patch/minor/major/none), version (the next X.Y.Z, empty when not releasing), previous (the current version).
 
-Exit codes: 0 decided · 1 the history or a version can't be read · 2 usage
+Exit codes: 0 decided · 1 the history or a version can't be read · 2 usage, or `auto` without GH_TOKEN
 
 Stdlib only, Python 3.10+. Reference: the release-plan section of this repo's README.
 """
@@ -46,6 +46,7 @@ class PlanError(Exception):
 class PullRequest:
     number: int
     labels: tuple[str, ...]
+    merge_commit: str | None = None
 
 
 @dataclass
@@ -117,7 +118,7 @@ def last_tag(repo: Path, prefix: str) -> str | None:
 
 
 def commits_since(repo: Path, tag: str | None) -> list[tuple[str, str]]:
-    """(sha, subject) of each first-parent commit after `tag`, newest first. First-parent keeps a merged branch's own commits, and any `(#N)` issue reference in them, out of the tally."""
+    """(sha, subject) of each first-parent commit after `tag`, newest first. First-parent skips the commits inside a merge commit's branch; a rebase merge puts its commits on this line, so `collect_prs` verifies any PR a subject names."""
     out = _git(repo, "log", "--first-parent", "--format=%H%x09%s", f"{tag}..HEAD" if tag else "HEAD")
     commits = []
     for line in out.splitlines():
@@ -153,40 +154,49 @@ class GitHub:
             raise PlanError(f"gh returned something other than JSON: {e}") from e
 
     def pull_request(self, number: int) -> PullRequest | None:
-        """PR `number` if it merged; None when it's open or closed unmerged."""
-        data = self._gh("pr", "view", str(number), "--repo", self.repo, "--json", "number,state,labels")
+        """PR `number` with its merge commit if it merged; None when it's open or closed unmerged."""
+        data = self._gh("pr", "view", str(number), "--repo", self.repo, "--json", "number,state,labels,mergeCommit")
         if not isinstance(data, dict) or data.get("state") != "MERGED":
             return None
-        return PullRequest(number, tuple(str(lab.get("name", "")) for lab in data.get("labels") or []))
+        merge_commit = (data.get("mergeCommit") or {}).get("oid")
+        return PullRequest(number, tuple(str(lab.get("name", "")) for lab in data.get("labels") or []), merge_commit)
 
     def pulls_for_commit(self, sha: str) -> list[PullRequest]:
         """The merged PRs that brought `sha` into the repository; [] for a commit pushed directly."""
         data = self._gh("api", f"repos/{self.repo}/commits/{sha}/pulls")
         if not isinstance(data, list):
             raise PlanError(f"unexpected response for commit {sha[:12]}")
-        return [PullRequest(int(pr["number"]), tuple(str(lab.get("name", "")) for lab in pr.get("labels") or [])) for pr in data if pr.get("merged_at")]
+        return [PullRequest(int(pr["number"]), tuple(str(lab.get("name", "")) for lab in pr.get("labels") or []), pr.get("merge_commit_sha")) for pr in data if pr.get("merged_at")]
 
 
-def collect_prs(commits: list[tuple[str, str]], github: GitHub, warn: Callable[[str], None]) -> list[PullRequest]:
+def _named_pr(github: GitHub, number: int, sha: str, cache: dict[int, PullRequest | None]) -> PullRequest | None:
+    """PR `number` when its merge commit is `sha`, else None. A subject's `(#N)` can be an issue, or an older PR cited by a rebase-merged commit, so it is never taken at its word."""
+    if number not in cache:
+        try:
+            cache[number] = github.pull_request(number)
+        except PlanError:
+            cache[number] = None
+    pr = cache[number]
+    return pr if pr is not None and pr.merge_commit == sha else None
+
+
+def collect_prs(commits: list[tuple[str, str]], github: GitHub, warn: Callable[[str], None], log: Callable[[str], None] = lambda _m: None) -> list[PullRequest]:
     """Every merged PR behind `commits`, once each, oldest first."""
     seen: dict[int, PullRequest] = {}
+    cache: dict[int, PullRequest | None] = {}
     for sha, subject in reversed(commits):
         number = pr_number(subject)
-        try:
-            if number is not None:
-                if number in seen:
-                    continue
-                pr = github.pull_request(number)
-                if pr is None:
-                    warn(f"#{number} (from {sha[:12]}) isn't a merged pull request; it doesn't count toward the bump")
-                    continue
-                found = [pr]
-            else:
-                found = github.pulls_for_commit(sha)
-        except PlanError as e:
-            target = f"#{number}" if number is not None else f"the pull request behind {sha[:12]}"
-            warn(f"couldn't read {target}, so it doesn't count toward the bump: {e}")
+        named = _named_pr(github, number, sha, cache) if number is not None else None
+        if named is not None:
+            seen.setdefault(named.number, named)
             continue
+        try:
+            found = github.pulls_for_commit(sha)
+        except PlanError as e:
+            warn(f"couldn't read the pull request behind {sha[:12]}, so it doesn't count toward the bump: {e}")
+            continue
+        if number is not None and not found:
+            log(f"{sha[:12]} names #{number}, which didn't merge it, and no pull request did")
         for pr in found:
             seen.setdefault(pr.number, pr)
     return list(seen.values())
@@ -195,7 +205,7 @@ def collect_prs(commits: list[tuple[str, str]], github: GitHub, warn: Callable[[
 # --- the plan ----------------------------------------------------------------
 
 
-def plan(repo: Path, *, current: str, version_type: str, prefix: str, github: GitHub | None, warn: Callable[[str], None]) -> Plan:
+def plan(repo: Path, *, current: str, version_type: str, prefix: str, github: GitHub | None, warn: Callable[[str], None], log: Callable[[str], None] = lambda _m: None) -> Plan:
     parse_version(current)
     if version_type in LEVELS:
         return Plan(True, version_type, next_version(current, version_type), current, tally=[f"forced {version_type} bump"])
@@ -207,7 +217,7 @@ def plan(repo: Path, *, current: str, version_type: str, prefix: str, github: Gi
     tag = last_tag(repo, prefix)
     best = "none"
     tally: list[str] = []
-    for pr in collect_prs(commits_since(repo, tag), github, warn):
+    for pr in collect_prs(commits_since(repo, tag), github, warn, log):
         level = level_of(pr.labels)
         tally.append(f"#{pr.number}: {'skip version' if level is None else level}")
         if level is not None and RANK[level] > RANK[best]:
@@ -233,15 +243,23 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     version_type = (args.version_type or "auto").strip().lower()
-    repository = os.environ.get("GITHUB_REPOSITORY", "")
-    github = GitHub(repository) if os.environ.get("GH_TOKEN") and repository else None
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    github = None
+    if version_type == "auto":
+        if not os.environ.get("GH_TOKEN"):
+            print(f"{'::error::' if in_actions else 'error: '}github-token is required with version-type auto: it reads the merged PRs' labels", file=sys.stderr)
+            return 2
+        if not repository:
+            print(f"{'::error::' if in_actions else 'error: '}GITHUB_REPOSITORY is unset, so there's no repository to read PRs from", file=sys.stderr)
+            return 2
+        github = GitHub(repository)
 
     def warn(message: str) -> None:
         print(f"::warning::{message}" if in_actions else f"warning: {message}", file=sys.stderr)
 
     try:
-        result = plan(args.repo.resolve(), current=args.current_version.strip(), version_type=version_type, prefix=args.tag_prefix, github=github, warn=warn)
+        result = plan(args.repo.resolve(), current=args.current_version.strip(), version_type=version_type, prefix=args.tag_prefix, github=github, warn=warn, log=print)
     except PlanError as e:
         print(f"::error::{e}" if in_actions else f"error: {e}", file=sys.stderr)
         return 1

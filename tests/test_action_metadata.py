@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
-from actionrunner import ROOT, load
+from actionrunner import ROOT, inherited_env, load
 
 ACTIONS = sorted(p.parent.name for p in ROOT.glob("*/action.yml"))
 
@@ -95,3 +96,16 @@ def test_there_are_third_party_uses_to_check():
 @pytest.mark.parametrize(("path", "line"), [pytest.param(p, line, id=f"{p.parent.name}/{p.name}:{line[:60]}") for p, line in _uses_lines() if "uses: ./" not in line])
 def test_third_party_actions_are_pinned_to_a_full_sha(path, line):
     assert _PIN.search(line), f"{path}: {line}"
+
+
+@pytest.mark.parametrize("path", [".mg-tools/scratch/session/notes.md", ".worktrees/branch/README.md", "scripts/__pycache__/x.pyc"])
+def test_local_tooling_folders_are_ignored(path):
+    """This repo is public, so session scratch and worktrees must never be addable."""
+    assert subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", path], check=False).returncode == 0
+
+
+def test_the_runner_hands_steps_no_token_of_its_own(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "leak")
+    monkeypatch.setenv("GITHUB_TOKEN", "leak")
+    env = inherited_env({"GH_TOKEN": "leak", "OTHER": "kept"})
+    assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env and env["OTHER"] == "kept"

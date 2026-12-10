@@ -103,19 +103,28 @@ def test_a_shallow_checkout_is_refused(history, tmp_path):
 
 
 class FakeGitHub(rp.GitHub):
-    def __init__(self, prs: dict[int, tuple[str, ...] | None] | None = None, commits: dict[str, list[rp.PullRequest]] | None = None, broken: set[int] | None = None):
+    """PRs by number (None for one that never merged) and PRs by commit, recording each read."""
+
+    def __init__(self):
         super().__init__("example/widgets")
-        self.prs = prs or {}
-        self.commits = commits or {}
-        self.broken = broken or set()
+        self.prs: dict[int, rp.PullRequest | None] = {}
+        self.commits: dict[str, list[rp.PullRequest]] = {}
+        self.reads: list[str] = []
+
+    def merged(self, number: int, sha: str, *labels: str) -> rp.PullRequest:
+        pr = rp.PullRequest(number, labels, sha)
+        self.prs[number] = pr
+        self.commits[sha] = [pr]
+        return pr
 
     def pull_request(self, number):
-        if number in self.broken or number not in self.prs:
+        self.reads.append(f"pr {number}")
+        if number not in self.prs:
             raise rp.PlanError("no pull requests found")
-        labels = self.prs[number]
-        return None if labels is None else rp.PullRequest(number, labels)
+        return self.prs[number]
 
     def pulls_for_commit(self, sha):
+        self.reads.append(f"commit {sha[:7]}")
         return self.commits.get(sha, [])
 
 
@@ -125,30 +134,85 @@ def _plan(repo: Path, github: rp.GitHub | None, *, version_type: str = "auto", c
 
 
 def test_the_highest_label_since_the_last_tag_wins(history):
-    _commit(history, "feat: before the tag (#1)")
+    gh = FakeGitHub()
+    gh.merged(1, _commit(history, "feat: before the tag (#1)"), "version:major")
     git(history, "tag", "v1.4.2")
-    _commit(history, "fix: a (#2)")
-    _commit(history, "feat: b (#3)")
-    _commit(history, "docs: c (#4)")
-    plan, warnings = _plan(history, FakeGitHub({1: ("version:major",), 2: ("version:patch",), 3: ("version:minor", "enhancement"), 4: ()}))
+    gh.merged(2, _commit(history, "fix: a (#2)"), "version:patch")
+    gh.merged(3, _commit(history, "feat: b (#3)"), "version:minor", "enhancement")
+    gh.merged(4, _commit(history, "docs: c (#4)"))
+    plan, warnings = _plan(history, gh)
     assert (plan.release, plan.bump, plan.version, plan.previous) == (True, "minor", "1.5.0", "1.4.2")
     assert plan.tally == ["#2: patch", "#3: minor", "#4: none"] and warnings == []
 
 
+def test_a_squash_subject_confirmed_by_its_merge_commit_needs_one_read(history):
+    git(history, "tag", "v1.4.2")
+    gh = FakeGitHub()
+    gh.merged(2, _commit(history, "fix: a (#2)"), "version:patch")
+    plan, _ = _plan(history, gh)
+    assert plan.version == "1.4.3" and gh.reads == ["pr 2"]
+
+
+def test_a_merge_commit_subject_is_confirmed_the_same_way(history):
+    git(history, "tag", "v1.4.2")
+    git(history, "checkout", "-q", "-b", "feature")
+    _commit(history, "feat: work")
+    git(history, "checkout", "-q", "main")
+    git(history, "merge", "-q", "--no-ff", "feature", "-m", "Merge pull request #9 from example/feature")
+    gh = FakeGitHub()
+    gh.merged(9, git(history, "rev-parse", "HEAD").strip(), "version:minor")
+    plan, _ = _plan(history, gh)
+    assert plan.version == "1.5.0" and gh.reads == ["pr 9"]
+
+
+def test_a_rebased_commit_citing_an_issue_counts_its_real_pr(history):
+    """`gh pr view 112` fails because #112 is an issue; the commit's own PR is looked up instead."""
+    git(history, "tag", "v1.4.2")
+    sha = _commit(history, "Fix the parser (#112)")
+    gh = FakeGitHub()
+    gh.commits[sha] = [rp.PullRequest(120, ("version:minor",), "f" * 40)]
+    plan, warnings = _plan(history, gh)
+    assert plan.version == "1.5.0" and plan.tally == ["#120: minor"] and warnings == []
+    assert gh.reads == ["pr 112", f"commit {sha[:7]}"]
+
+
+def test_a_rebased_commit_citing_an_older_pr_doesnt_count_that_pr(history):
+    gh = FakeGitHub()
+    gh.merged(5, _commit(history, "feat: the old one (#5)"), "version:major")
+    git(history, "tag", "v1.4.2")
+    sha = _commit(history, "fix: follow up on the old one (#5)")
+    gh.commits[sha] = [rp.PullRequest(130, ("version:patch",), "e" * 40)]
+    plan, _ = _plan(history, gh)
+    assert (plan.bump, plan.tally) == ("patch", ["#130: patch"])
+
+
+def test_a_pr_cited_twice_since_the_tag_counts_once(history):
+    git(history, "tag", "v1.4.2")
+    gh = FakeGitHub()
+    gh.merged(6, _commit(history, "feat: six (#6)"), "version:minor")
+    sha = _commit(history, "fix: more on six (#6)")
+    gh.commits[sha] = [rp.PullRequest(7, ("version:patch",), sha)]
+    plan, _ = _plan(history, gh)
+    assert plan.tally == ["#6: minor", "#7: patch"]
+    assert gh.reads.count("pr 6") == 1, "a PR read once is cached"
+
+
 def test_skip_version_drops_one_pr_not_the_run(history):
     git(history, "tag", "v1.4.2")
-    _commit(history, "feat: big (#2)")
-    _commit(history, "fix: small (#3)")
-    plan, _ = _plan(history, FakeGitHub({2: ("version:major", "skip version"), 3: ("version:patch",)}))
+    gh = FakeGitHub()
+    gh.merged(2, _commit(history, "feat: big (#2)"), "version:major", "skip version")
+    gh.merged(3, _commit(history, "fix: small (#3)"), "version:patch")
+    plan, _ = _plan(history, gh)
     assert (plan.bump, plan.version) == ("patch", "1.4.3")
     assert "#2: skip version" in plan.tally
 
 
 def test_no_label_means_no_release(history):
     git(history, "tag", "v1.4.2")
-    _commit(history, "fix: unlabeled (#2)")
+    gh = FakeGitHub()
+    gh.merged(2, _commit(history, "fix: unlabeled (#2)"), "bug")
     _commit(history, "docs(changelog): fold fragments [skip ci]")
-    plan, _ = _plan(history, FakeGitHub({2: ("bug",)}))
+    plan, _ = _plan(history, gh)
     assert (plan.release, plan.bump, plan.version, plan.previous) == (False, "none", "", "1.4.2")
 
 
@@ -159,26 +223,41 @@ def test_nothing_merged_since_the_tag_means_no_release(history):
 
 
 def test_without_a_tag_every_pr_in_history_counts(history):
-    _commit(history, "feat: first (#1)")
-    plan, _ = _plan(history, FakeGitHub({1: ("version:minor",)}), current="0.1.0")
+    gh = FakeGitHub()
+    gh.merged(1, _commit(history, "feat: first (#1)"), "version:minor")
+    plan, _ = _plan(history, gh, current="0.1.0")
     assert (plan.version, plan.last_tag) == ("0.2.0", None)
 
 
 def test_a_major_label_before_one_point_oh_gives_one_point_oh(history):
     git(history, "tag", "v0.4.0")
-    _commit(history, "feat!: break it (#2)")
-    plan, _ = _plan(history, FakeGitHub({2: ("version:major",)}), current="0.4.0")
+    gh = FakeGitHub()
+    gh.merged(2, _commit(history, "feat!: break it (#2)"), "version:major")
+    plan, _ = _plan(history, gh, current="0.4.0")
     assert plan.version == "1.0.0"
 
 
-def test_an_unreadable_or_unmerged_pr_is_a_warning(history):
+def test_an_unmerged_or_unknown_pr_falls_back_to_the_commit(history):
     git(history, "tag", "v1.4.2")
+    gh = FakeGitHub()
     _commit(history, "fix: refers to an issue, not a PR (#40)")
+    gh.prs[41] = None
     _commit(history, "fix: closed without merging (#41)")
-    _commit(history, "fix: real (#42)")
-    plan, warnings = _plan(history, FakeGitHub({41: None, 42: ("version:patch",)}, broken={40}))
-    assert plan.version == "1.4.3"
-    assert len(warnings) == 2 and "#40" in warnings[0] and "#41" in warnings[1] and "isn't a merged pull request" in warnings[1]
+    gh.merged(42, _commit(history, "fix: real (#42)"), "version:patch")
+    plan, warnings = _plan(history, gh)
+    assert plan.version == "1.4.3" and plan.tally == ["#42: patch"] and warnings == []
+
+
+def test_a_failed_commit_lookup_is_a_warning(history):
+    git(history, "tag", "v1.4.2")
+    sha = _commit(history, "feat: rebased")
+
+    class Broken(FakeGitHub):
+        def pulls_for_commit(self, sha):
+            raise rp.PlanError("HTTP 502")
+
+    plan, warnings = _plan(history, Broken())
+    assert not plan.release and warnings == [f"couldn't read the pull request behind {sha[:12]}, so it doesn't count toward the bump: HTTP 502"]
 
 
 def test_a_commit_without_a_pr_in_its_subject_is_looked_up(history):
@@ -186,8 +265,10 @@ def test_a_commit_without_a_pr_in_its_subject_is_looked_up(history):
     git(history, "tag", "v1.4.2")
     first = _commit(history, "feat: rebased commit one")
     second = _commit(history, "feat: rebased commit two")
-    pr = rp.PullRequest(7, ("version:minor",))
-    plan, _ = _plan(history, FakeGitHub(commits={first: [pr], second: [pr]}))
+    gh = FakeGitHub()
+    pr = rp.PullRequest(7, ("version:minor",), second)
+    gh.commits.update({first: [pr], second: [pr]})
+    plan, _ = _plan(history, gh)
     assert plan.version == "1.5.0" and plan.tally == ["#7: minor"]
 
 
@@ -211,47 +292,61 @@ def test_an_unknown_version_type_is_refused(history):
 
 @pytest.fixture
 def merged(bare, tmp_path):
-    """A clone of a remote whose main has a v1.4.2 tag and three PRs merged since: squash, merge commit, and rebase."""
+    """A clone of a remote whose main has a v1.4.2 tag and three PRs merged since (squash #21, merge commit #22, rebase), plus each one's commit."""
     seed = clone(bare, tmp_path / "seed")
     (seed / "VERSION").write_text("1.4.2\n")
     commit_all(seed, "chore(release): v1.4.2 [skip ci]")
     git(seed, "tag", "-a", "v1.4.2", "-m", "v1.4.2")
-    _commit(seed, "fix: squash merged (#21)")
+    squash = _commit(seed, "fix: squash merged (#21)")
     git(seed, "checkout", "-q", "-b", "feat/merge")
     _commit(seed, "feat: merge-committed work, citing #21")
     git(seed, "checkout", "-q", "main")
     git(seed, "merge", "-q", "--no-ff", "feat/merge", "-m", "Merge pull request #22 from example/feat-merge")
-    rebased = _commit(seed, "feat: rebase merged")
+    merge = git(seed, "rev-parse", "HEAD").strip()
+    rebased = _commit(seed, "feat: rebase merged, following up (#21)")
     _commit(seed, "docs(changelog): fold fragments [skip ci]")
     git(seed, "push", "-q", "--follow-tags", "origin", "main")
-    return clone(bare, tmp_path / "work"), rebased
+    return clone(bare, tmp_path / "work"), {"squash": squash, "merge": merge, "rebased": rebased}
 
 
 def _outputs(path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in path.read_text().splitlines())
 
 
+FIELDS = "number,state,labels,mergeCommit"
+
+
 def test_the_cli_aggregates_labels_through_gh(merged, fake_gh, tmp_path, monkeypatch, capsys):
-    work, rebased = merged
-    fake_gh.pr(21, "version:patch")
-    fake_gh.pr(22, "version:minor", "skip version")
-    fake_gh.commit_pr(rebased, 23, "version:minor")
+    work, sha = merged
+    fake_gh.pr(21, "version:patch", merge_commit=sha["squash"])
+    fake_gh.pr(22, "version:minor", "skip version", merge_commit=sha["merge"])
+    fake_gh.commit_pr(sha["rebased"], 23, "version:minor")
     out = tmp_path / "out"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     assert rp.main(["--current-version", "1.4.2", "--repo", str(work)]) == 0
     assert _outputs(out) == {"release": "true", "bump": "minor", "version": "1.5.0", "previous": "1.4.2"}
     commands = fake_gh.commands()
-    assert ["pr", "view", "21", "--repo", "example/widgets", "--json", "number,state,labels"] in commands
-    assert ["pr", "view", "22", "--repo", "example/widgets", "--json", "number,state,labels"] in commands
-    assert ["api", f"repos/example/widgets/commits/{rebased}/pulls"] in commands
-    assert len(commands) == 4, "one read per PR subject, one per other first-parent commit"
+    assert commands[:2] == [["pr", "view", "21", "--repo", "example/widgets", "--json", FIELDS], ["pr", "view", "22", "--repo", "example/widgets", "--json", FIELDS]]
+    assert ["api", f"repos/example/widgets/commits/{sha['rebased']}/pulls"] in commands
+    assert len(commands) == 4, "#21's second citation reuses the first read; the rebased and fold commits are looked up"
     assert "#22: skip version" in capsys.readouterr().out
 
 
+def test_the_cli_counts_a_rebased_commits_own_pr_not_the_one_it_cites(merged, fake_gh, tmp_path, monkeypatch):
+    work, sha = merged
+    fake_gh.pr(21, "version:major", merge_commit=sha["squash"])
+    fake_gh.pr(22, merge_commit=sha["merge"])
+    fake_gh.commit_pr(sha["rebased"], 23, "version:patch")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    git(work, "tag", "v1.4.3", sha["merge"])
+    assert rp.main(["--current-version", "1.4.3", "--repo", str(work)]) == 0
+    assert _outputs(tmp_path / "out")["version"] == "1.4.4", "#21's version:major merged before v1.4.3"
+
+
 def test_the_cli_releases_nothing_without_labels(merged, fake_gh, tmp_path, monkeypatch):
-    work, _ = merged
-    fake_gh.pr(21)
-    fake_gh.pr(22, "documentation")
+    work, sha = merged
+    fake_gh.pr(21, merge_commit=sha["squash"])
+    fake_gh.pr(22, "documentation", merge_commit=sha["merge"])
     out = tmp_path / "out"
     summary = tmp_path / "summary"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
@@ -261,25 +356,26 @@ def test_the_cli_releases_nothing_without_labels(merged, fake_gh, tmp_path, monk
     assert "since v1.4.2" in summary.read_text()
 
 
-def test_the_cli_warns_on_a_failed_read_and_carries_on(merged, fake_gh, tmp_path, monkeypatch, capsys):
-    work, rebased = merged
-    fake_gh.pr(22, "version:patch")
-    fake_gh.state["api_fail"] = [rebased]
+def test_the_cli_warns_on_a_failed_lookup_and_carries_on(merged, fake_gh, tmp_path, monkeypatch, capsys):
+    work, sha = merged
+    fake_gh.pr(22, "version:patch", merge_commit=sha["merge"])
+    fake_gh.state["api_fail"] = [sha["rebased"]]
     fake_gh.save()
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     out = tmp_path / "out"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     assert rp.main(["--current-version", "1.4.2", "--repo", str(work)]) == 0
-    err = capsys.readouterr().err
-    assert "::warning::couldn't read #21" in err and f"::warning::couldn't read the pull request behind {rebased[:12]}" in err
+    captured = capsys.readouterr()
+    assert f"::warning::couldn't read the pull request behind {sha['rebased'][:12]}" in captured.err
+    assert f"{sha['squash'][:12]} names #21, which didn't merge it, and no pull request did" in captured.out
     assert _outputs(out)["version"] == "1.4.3"
 
 
 def test_the_cli_honors_a_tag_prefix(merged, fake_gh, tmp_path, monkeypatch):
-    work, _ = merged
-    git(work, "tag", "sdk-1.4.2", "HEAD~3")
-    fake_gh.pr(21, "version:major")
-    fake_gh.pr(22, "version:patch")
+    work, sha = merged
+    git(work, "tag", "sdk-1.4.2", sha["squash"])
+    fake_gh.pr(21, "version:major", merge_commit=sha["squash"])
+    fake_gh.pr(22, "version:patch", merge_commit=sha["merge"])
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
     assert rp.main(["--current-version", "1.4.2", "--tag-prefix", "sdk-", "--repo", str(work)]) == 0
     assert _outputs(tmp_path / "out")["version"] == "1.4.3", "#21 merged before sdk-1.4.2, so only #22 counts"
@@ -291,8 +387,27 @@ def test_the_cli_refuses_a_bad_current_version(merged, fake_gh, capsys):
     assert "isn't X.Y.Z" in capsys.readouterr().err
 
 
-def test_the_cli_refuses_auto_without_a_token(merged, monkeypatch, capsys):
+def test_the_cli_refuses_auto_without_a_token_before_reading_anything(merged, fake_gh, monkeypatch, capsys):
     work, _ = merged
-    monkeypatch.setenv("GITHUB_REPOSITORY", "example/widgets")
-    assert rp.main(["--current-version", "1.4.2", "--repo", str(work)]) == 1
-    assert "github-token" in capsys.readouterr().err
+    monkeypatch.delenv("GH_TOKEN")
+    assert rp.main(["--current-version", "1.4.2", "--repo", str(work)]) == 2
+    assert "github-token is required with version-type auto" in capsys.readouterr().err
+    assert fake_gh.calls == []
+
+
+def test_a_forced_bump_needs_no_token(merged, monkeypatch, tmp_path):
+    work, _ = merged
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    assert rp.main(["--current-version", "1.4.2", "--repo", str(work), "--version-type", "minor"]) == 0
+    assert _outputs(tmp_path / "out")["version"] == "1.5.0"
+
+
+def test_the_stub_gh_refuses_a_token_it_wasnt_given(merged, fake_gh, tmp_path, monkeypatch, capsys):
+    work, sha = merged
+    fake_gh.pr(21, "version:patch", merge_commit=sha["squash"])
+    monkeypatch.setenv("GH_TOKEN", "some-other-token")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    assert rp.main(["--current-version", "1.4.2", "--repo", str(work)]) == 0
+    assert _outputs(tmp_path / "out")["release"] == "false"
+    assert all(c.get("refused") == "token" for c in fake_gh.calls) and fake_gh.calls
+    assert "Bad credentials" in capsys.readouterr().err

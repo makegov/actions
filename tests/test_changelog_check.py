@@ -340,3 +340,10 @@ def test_ci_reads_the_pr_from_an_enterprise_api(pr_checkout, tmp_path):
 
     assert cc.run_ci({**_env(tmp_path), "GITHUB_API_URL": "https://ghe.example.com/api/v3"}, fetch=fetch) == 0
     assert seen == ["https://ghe.example.com/api/v3"]
+
+
+def test_ci_without_a_token_is_refused_before_reading_the_pr(pr_checkout, tmp_path, capsys):
+    calls: list[tuple] = []
+    env = {k: v for k, v in _env(tmp_path).items() if k != "GITHUB_TOKEN"}
+    assert cc.run_ci(env, fetch=lambda *a: calls.append(a) or _pr(draft=False)) == 2
+    assert "github-token is required" in capsys.readouterr().err and calls == []

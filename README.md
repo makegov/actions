@@ -100,7 +100,7 @@ Draft PRs pass untested; draft status and labels are read from the live PR, so a
 
 | Input | Default | Purpose |
 | --- | --- | --- |
-| `github-token` | `github.token` | Reads the PR. |
+| `github-token` | `github.token` | Reads the PR; the check refuses to run without one. |
 | `exempt-paths` | `.github/`, `.claude/`, `docs/`, `README.md`, `CHANGELOG.md`, `.gitignore`, `vendor/`, `uv.lock` | A regex of changed paths that need no entry. |
 | `bot-allowlist` | empty | Authors who may edit a changelog directly; their edit counts as the entry. |
 | `exempt-authors` | empty | Authors whose PRs need no entry, e.g. `dependabot[bot]`. |
@@ -135,7 +135,7 @@ The job has no `if:`, since a skipped job passes a required check, and it leaves
 Moves each fragment's bullets to the top of the matching `###` subsection of `## [Unreleased]`, creating a missing subsection where the changelog's own sections put it, then deletes the fragment. In a changelog grouped by date (`## YYYY-MM-DD`), the bullets go under today's section instead. Every fragment is parsed before anything is written, so one bad fragment fails the run with the tree untouched.
 
 - **`push: "false"`** folds the checkout in place, staging the changelog and the fragment deletions, for a workflow that commits them itself (`release-cut` does).
-- **`push: "true"`** fetches the branch, folds, commits, and pushes, re-folding from a fresh fetch when another merge lands first. Without an App it pushes with `github-token`, and that commit starts no other workflow. With `app-client-id` and `app-private-key` it pushes as the App, whose commit does trigger workflows; pass the App's `bot-name` and `bot-email` too.
+- **`push: "true"`** fetches the branch, folds, commits, and pushes, re-folding from a fresh fetch when another merge lands first. Without an App it pushes with `github-token`, and that commit starts no other workflow; with neither, it refuses to push. With `app-client-id` and `app-private-key` it pushes as the App, whose commit does trigger workflows; pass the App's `bot-name` and `bot-email` too.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
@@ -166,14 +166,14 @@ Permissions: `contents: read` without push, `contents: write` with it.
 
 Decides whether this run releases. With `version-type: auto` it reads every PR merged into the checked-out branch since the last `<tag-prefix>X.Y.Z` tag reachable from `HEAD` (all history when there is none) and takes the highest `version:patch|minor|major` label; a PR labeled `skip version` doesn't count, and no label means no release. Counting since the last tag means a failed run is caught up by the next one. `patch`, `minor`, or `major` forces that bump without reading labels.
 
-PRs come from the branch's first-parent history: a merge commit's `Merge pull request #N` and a squash commit's trailing `(#N)` name theirs, and any other commit is looked up through the API, so a rebase merge counts too. A PR it can't read is a warning, not a failure.
+PRs come from the branch's first-parent history. A merge commit's `Merge pull request #N` or a squash commit's trailing `(#N)` counts only when PR #N's merge commit is that commit; every other commit, including a rebase-merged one whose `(#N)` cites an issue or an older PR, is looked up through the API, so each PR counts once. A commit it can't look up is a warning, not a failure. Without `github-token`, `auto` refuses before reading anything.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
 | `version-type` | `auto` | `auto`, or `patch`, `minor`, or `major` to force. |
 | `current-version` | required | The repo's version now, `X.Y.Z`, read from its own version source. |
 | `tag-prefix` | `v` | What precedes `X.Y.Z` in a release tag. A moving `v1` or a `v1.2.0-rc1` never matches. |
-| `github-token` | required | Reads the PRs' labels. |
+| `github-token` | required | Reads the PRs' labels; `auto` refuses without it. |
 
 | Output | Value |
 | --- | --- |
@@ -202,7 +202,7 @@ With `release: "true"`, it:
 4. Creates the GitHub Release with the graduated section as its notes, plus a compare link to the previous tag.
 5. Runs each `dispatch` workflow at the tag and each `dispatch-main` workflow on the branch.
 
-It refuses, writing nothing, when `[Unreleased]` has no bullets at any depth, when the heading or the tag already exists, or when the checkout is shallow. Once the tag is pushed, steps 4 and 5 all run even if one fails, and the run then fails naming each, since a rerun would find nothing to release.
+It refuses, writing nothing, when `github-token` is empty, when `[Unreleased]` has no bullets at any depth, when the heading or the tag already exists, or when the checkout is shallow. The token check comes first because the checkout's own credentials would otherwise push the commit and the tag, leaving a tag with no release. Once the tag is pushed, steps 4 and 5 all run even if one fails, and the run then fails naming each, since a rerun would find nothing to release.
 
 With `release: "false"`, it commits any tracked change in the working tree (the fold) as `docs(changelog): fold fragments [skip ci]`, pushes it, and runs `dispatch-main` if it committed anything. No tag, no release.
 
